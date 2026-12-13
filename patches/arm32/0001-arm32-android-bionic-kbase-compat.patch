@@ -1,0 +1,430 @@
+From: panvk-kbase-android <builder@localhost>
+Subject: [PATCH arm32 0001] panvk/kbase/wsi: Android armeabi-v7a (32-bit) compatibility
+
+Purpose: Enable Android 32-bit ARM (armeabi-v7a / arm32_binder64) builds of the
+ universal PanVK kbase driver:
+ - Guard util_cache_granularity() == 0 on arm32 (cache_ops_null.c) with a
+   64-byte minimum in pan_kmod_queue_bo_map_sync() so deferred WB_MMAP sync
+   ranges do not collapse to size 0.
+ - Size EXEC_VA / JIT_INIT zones for 32-bit address spaces and fall back to
+   non-SAME_VA (CUSTOM_VA) only if mmap() of a GPU-only NO_MMAP BO hits ENOMEM.
+ - Sync imported dma-buf/ION BOs via DMA_BUF_IOCTL_SYNC and skip empty syncs in
+   kbase_kmod_flush_bo_map_syncs() when userspace cache ops are unavailable.
+ - Fix uint64_t printf format specifiers (%lu/%lx -> PRIu64/PRIx64) in
+   kbase_kmod.c and panvk_vX_gpu_queue.c.
+ - Add VKAPI_ATTR / VKAPI_CALL to AHB Vulkan entrypoints for aapcs-vfp ABI.
+ - Add 32-bit ARM PIC trampolines and unversioned .so + Termux $PREFIX/lib
+   dlopen fallback in wsi_x11_dlopen.c.
+Source/Reference: local port on top of universal v26.3.1 (jm-v7-wip p0175)
+Tested GPU: Mali-G52 MC1 (SM-A135F, arm32_binder64)
+Tested Kbase UAPI: JM 11.35 (bring-up)
+Mesa base range: 26.3.0-devel (pinned 5a07217f + prepare-rc5-tree.sh)
+Dependencies: prepare-rc5-tree.sh (p0175), -D_FILE_OFFSET_BITS=64
+Validation test: ./scripts/validate-binary.sh --abi android-arm32 dist/android-g52-v7-jm-armeabi-v7a/libvulkan_panfrost.so
+
+---
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index aad56a3..79531c5 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -2104,7 +2104,8 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+     * the zone, GPU_EX allocations fall back to CUSTOM_VA, so failure is
+     * not fatal. */
+    struct kbase_ioctl_mem_exec_init exec_init = {
+-      .va_pages = (4ull << 30) / kbase_kmod_page_size(),
++      .va_pages = (sizeof(void *) == 4 ? (256ull << 20) : (4ull << 30)) /
++                  kbase_kmod_page_size(),
+    };
+    if (ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &exec_init)) {
+       if (errno == EPERM || errno == EINVAL)
+@@ -2124,9 +2125,11 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
+     * panfork's.  Failure is non-fatal for enumeration but breaks tiler
+     * heaps, so warn. */
+    struct kbase_ioctl_mem_jit_init jit_init = {
+-      .va_pages = (128ull << 30) / kbase_kmod_page_size(),
++      .va_pages = (sizeof(void *) == 4 ? (512ull << 20) : (128ull << 30)) /
++                  kbase_kmod_page_size(),
+       .max_allocations = 255,
+-      .phys_pages = (128ull << 30) / kbase_kmod_page_size(),
++      .phys_pages = (sizeof(void *) == 4 ? (512ull << 20) : (128ull << 30)) /
++                    kbase_kmod_page_size(),
+    };
+    /* Bifrost (arch < 9) JM: nothing we allocate needs JIT or CUSTOM_VA
+     * (the tiler heap is a SAME_VA GROW_ON_GPF BO), and JIT_INIT fails with
+@@ -2713,7 +2716,7 @@ kbase_kmod_import_dmabuf(struct pan_kmod_dev *dev,
+       kbase_bo->nc_listed = true;
+       simple_mtx_unlock(&kbase_dev->nc_lock);
+    }
+-   mesa_log(MESA_LOG_DEBUG, MESA_LOG_TAG, "kbase_kmod_bo_alloc_dmabuf: succeeded for %d, bo_size=%lu, handle=%u", kbase_bo->dmabuf_fd, bo_size, handle);
++   mesa_log(MESA_LOG_DEBUG, MESA_LOG_TAG, "kbase_kmod_bo_alloc_dmabuf: succeeded for %d, bo_size=%" PRIu64 ", handle=%u", kbase_bo->dmabuf_fd, bo_size, handle);
+    mesa_log(MESA_LOG_DEBUG, MESA_LOG_TAG, "kbase: import flags=0x%llx -> va=0x%llx pages=%llu outflags=0x%llx",
+              (unsigned long long)import_flags,
+              (unsigned long long)req.out.gpu_va,
+@@ -2981,6 +2984,14 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
+     * both build the same request.  Some vendor CSF kernels (v14 G1-Ultra,
+     * Linux 6.12) reject ALLOC_EX with ENOTTY: fall back to MEM_ALLOC until
+     * one path has succeeded, then stick to it. */
++   /* On 32-bit clients, keep SAME_VA by default (matching JM v7 / kbase
++    * expectations); if mmap() of a GPU-only (NO_MMAP) BO exhausts the 32-bit
++    * CPU VA space, we can retry without BASE_MEM_SAME_VA (CUSTOM_VA). */
++   bool allow_no_same_va_fallback =
++      sizeof(void *) == 4 && (kmod_flags & PAN_KMOD_BO_FLAG_NO_MMAP) &&
++      !(kmod_flags & PAN_KMOD_BO_FLAG_EXECUTABLE) &&
++      (alloc_flags & BASE_MEM_SAME_VA);
++
+ retry_alloc:;
+    uint32_t path = p_atomic_read(&kbase_dev->mem_alloc_path);
+    bool done = false;
+@@ -3072,32 +3083,44 @@ retry_alloc:;
+    kbase_bo->cpu_gpu_coherent =
+       (alloc_flags & BASE_MEM_COHERENT_SYSTEM) != 0;
+ 
+-   /* Establish the CPU mapping right away:
++   /* Establish the CPU mapping right away when needed:
+     *  - for SAME_VA regions out.gpu_va is a cookie, and this mmap() is what
+     *    actually creates the region mapping — the returned CPU address IS
+     *    the GPU VA;
+     *  - for EXEC_VA-zone regions out.gpu_va is already a real GPU VA that
+-    *    doubles as the mmap offset.
++    *    doubles as the mmap offset (skipped for NO_MMAP GPU-only BOs);
+     * The mapping is kept for the whole BO lifetime (see bo_mmap/bo_munmap).
+     */
+-   void *cpu_ptr = mmap(NULL, va_pages * page_size, PROT_READ | PROT_WRITE,
+-                        MAP_SHARED, dev->fd, alloc_gpu_va);
+-   if (cpu_ptr == MAP_FAILED) {
+-      mesa_loge("kbase: mmap of BO (cookie/VA 0x%" PRIx64 ", size %" PRIu64
+-                ") failed: %s", alloc_gpu_va,
+-                va_pages * page_size, strerror(errno));
+-
+-      /* MEM_FREE works on both real VAs and pending cookies. */
+-      struct kbase_ioctl_mem_free free_req = { .gpu_addr = alloc_gpu_va };
+-      ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
+-      goto err_free_bo;
++   void *cpu_ptr = NULL;
++   if (kbase_bo->same_va || !(kmod_flags & PAN_KMOD_BO_FLAG_NO_MMAP)) {
++      cpu_ptr = mmap(NULL, va_pages * page_size, PROT_READ | PROT_WRITE,
++                     MAP_SHARED, dev->fd, alloc_gpu_va);
++      if (cpu_ptr == MAP_FAILED) {
++         const int mmap_err = errno;
++         /* MEM_FREE works on both real VAs and pending cookies. */
++         struct kbase_ioctl_mem_free free_req = { .gpu_addr = alloc_gpu_va };
++         ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
++
++         if (allow_no_same_va_fallback && mmap_err == ENOMEM) {
++            allow_no_same_va_fallback = false;
++            alloc_flags = to_kbase_mem_flags(kmod_flags) & ~BASE_MEM_SAME_VA;
++            goto retry_alloc;
++         }
++
++         mesa_loge("kbase: mmap of BO (cookie/VA 0x%" PRIx64 ", size %" PRIu64
++                   ") failed: %s", alloc_gpu_va,
++                   va_pages * page_size, strerror(mmap_err));
++         goto err_free_bo;
++      }
++   } else {
++      kbase_bo->owns_cpu_mapping = false;
+    }
+ 
+    kbase_bo->cpu_ptr = cpu_ptr;
+    kbase_bo->gpu_mapping = cpu_ptr;
+    kbase_bo->gpu_va = kbase_bo->same_va ? (uintptr_t)cpu_ptr : alloc_gpu_va;
+ 
+-   if (commit_pages && !(kmod_flags & PAN_KMOD_BO_FLAG_NO_ZERO)) {
++   if (cpu_ptr && commit_pages && !(kmod_flags & PAN_KMOD_BO_FLAG_NO_ZERO)) {
+       memset(cpu_ptr, 0, commit_pages * page_size);
+       if ((alloc_flags & BASE_MEM_CACHED_CPU) && !kbase_bo->cpu_gpu_coherent) {
+          struct kbase_ioctl_mem_sync sync_req = {
+@@ -3319,6 +3342,9 @@ kbase_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev)
+       struct kbase_kmod_bo *kbase_bo =
+          container_of(sync->bo, struct kbase_kmod_bo, base);
+ 
++      if (!sync->size || !kbase_bo->cpu_ptr)
++         continue;
++
+       const bool flush = sync->type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH;
+ 
+       /* System-coherent regions (dma-heap imports on DDKs that report
+@@ -3327,6 +3353,24 @@ kbase_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev)
+       if (kbase_bo->cpu_gpu_coherent)
+          continue;
+ 
++      /* Imported dma-buf/ION BOs have cpu_ptr mapped from dmabuf_fd rather
++       * than the kbase fd, so KBASE_IOCTL_MEM_SYNC rejects cpu_ptr with
++       * EINVAL; sync them through DMA_BUF_IOCTL_SYNC on dmabuf_fd. */
++      if (kbase_bo->dmabuf_fd >= 0) {
++         struct dma_buf_sync dbs = {
++            .flags = (flush ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START) |
++                     DMA_BUF_SYNC_RW,
++         };
++         int ret;
++         do {
++            ret = ioctl(kbase_bo->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &dbs);
++         } while (ret && (errno == EINTR || errno == EAGAIN));
++         if (ret)
++            mesa_logw_once("kbase: DMA_BUF_IOCTL_SYNC failed: %s",
++                           strerror(errno));
++         continue;
++      }
++
+       struct kbase_ioctl_mem_sync req = {
+          .handle = kbase_bo->gpu_va,
+          .user_addr = (uintptr_t)kbase_bo->cpu_ptr + sync->start,
+@@ -3336,8 +3380,10 @@ kbase_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev)
+ 
+       int ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_SYNC, &req);
+       if (ret) {
+-         mesa_loge("kbase: KBASE_IOCTL_MEM_SYNC failed: %s", strerror(errno));
+-         return -1;
++         mesa_loge("kbase: KBASE_IOCTL_MEM_SYNC failed (handle=0x%" PRIx64
++                   " user=0x%" PRIx64 " size=%" PRIu64 " type=%u): %s",
++                   req.handle, req.user_addr, req.size, req.type,
++                   strerror(errno));
+       }
+    }
+ 
+diff --git a/src/panfrost/lib/kmod/pan_kmod.c b/src/panfrost/lib/kmod/pan_kmod.c
+index 277df8c..98883a7 100644
+--- a/src/panfrost/lib/kmod/pan_kmod.c
++++ b/src/panfrost/lib/kmod/pan_kmod.c
+@@ -360,8 +360,9 @@ pan_kmod_queue_bo_map_sync(struct pan_kmod_bo *bo, uint64_t bo_offset,
+        MAX_PENDING_SYNC_OPS)
+       pan_kmod_flush_bo_map_syncs_locked(dev);
+ 
+-   uint64_t start = bo_offset & ~((uint64_t)util_cache_granularity() - 1);
+-   uint64_t end = ALIGN_POT(bo_offset + range, util_cache_granularity());
++   const uint64_t gran = MAX2((uint64_t)util_cache_granularity(), 64);
++   uint64_t start = bo_offset & ~(gran - 1);
++   uint64_t end = ALIGN_POT(bo_offset + range, gran);
+ 
+    /* A command buffer often dirties several neighboring slices of the same
+     * mapped BO before the next submit.  Coalesce those slices here so a
+diff --git a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+index a960824..7a50789 100644
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -788,7 +788,7 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
+ 
+    if (dev->debug.decode_ctx && PANVK_DEBUG(DUMP)) {
+       pandecode_user_msg(dev->debug.decode_ctx,
+-         "\nSubqueue %d Ringbuffer Trampoline [job %lu, gpu_va: %lx, cpu=%p, Size %u bytes, to %lx]:\n",
++         "\nSubqueue %d Ringbuffer Trampoline [job %" PRIu64 ", gpu_va: %" PRIx64 ", cpu=%p, Size %u bytes, to %" PRIx64 "]:\n",
+          subqueue, subq->kbase.emitted_jobs, subq->kbase.ringbuf_dev + offset,
+          subq->kbase.ringbuf_cpu + offset, padded_size, stream_addr);
+ 
+@@ -1010,8 +1010,8 @@ kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
+             //    "\nSubqueue %d Ringbuffer Trampoline [job %lu, gpu_va: %lx, cpu=%p, Size %u bytes, to %lx]:\n",
+             //    subqueue, subq->kbase.emitted_jobs, subq->kbase.ringbuf_dev + offset,
+             //    subq->kbase.ringbuf_cpu + offset, padded_size, stream_addr);
+-            mesa_logi("kbase: csf timeout on subqueue %d @ job %lu / %lu: insert %lu (gpu_va: %lx), extract %lu (gpu_va: %lx)"
+-               ", last_job_offset %u (gpu_va: %lx), last_last_job_offset %u (gpu_va: %lx)",
++            mesa_logi("kbase: csf timeout on subqueue %d @ job %" PRIu64 " / %" PRIu64 ": insert %" PRIu64 " (gpu_va: %" PRIx64 "), extract %" PRIu64 " (gpu_va: %" PRIx64 ")"
++               ", last_job_offset %u (gpu_va: %" PRIx64 "), last_last_job_offset %u (gpu_va: %" PRIx64 ")",
+                subqueue, cell->seqno, target_seqno, insert, subq->kbase.ringbuf_dev + insert,
+                extract, subq->kbase.ringbuf_dev + extract,
+                last_job_offset, subq->kbase.ringbuf_dev + last_job_offset,
+@@ -1051,8 +1051,8 @@ kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
+             //    "\nSubqueue %d Ringbuffer Trampoline [job %lu, gpu_va: %lx, cpu=%p, Size %u bytes, to %lx]:\n",
+             //    subqueue, subq->kbase.emitted_jobs, subq->kbase.ringbuf_dev + offset,
+             //    subq->kbase.ringbuf_cpu + offset, padded_size, stream_addr);
+-            mesa_logi("kbase: csf error/potential timeout (error=%d) on subqueue %d @ job %lu / %lu: insert %lu (gpu_va: %lx), extract %lu (gpu_va: %lx)"
+-               ", last_job_offset %u (gpu_va: %lx), last_last_job_offset %u (gpu_va: %lx)",
++            mesa_logi("kbase: csf error/potential timeout (error=%d) on subqueue %d @ job %" PRIu64 " / %" PRIu64 ": insert %" PRIu64 " (gpu_va: %" PRIx64 "), extract %" PRIu64 " (gpu_va: %" PRIx64 ")"
++               ", last_job_offset %u (gpu_va: %" PRIx64 "), last_last_job_offset %u (gpu_va: %" PRIx64 ")",
+                error_type, subqueue, cell->seqno, target_seqno, insert, subq->kbase.ringbuf_dev + insert,
+                extract, subq->kbase.ringbuf_dev + extract,
+                last_job_offset, subq->kbase.ringbuf_dev + last_job_offset,
+diff --git a/src/panfrost/vulkan/panvk_android.c b/src/panfrost/vulkan/panvk_android.c
+index 91fe72d..dadb30e 100644
+--- a/src/panfrost/vulkan/panvk_android.c
++++ b/src/panfrost/vulkan/panvk_android.c
+@@ -436,7 +436,7 @@ panvk_android_allocate_ahb_memory(VkDevice device,
+    return VK_SUCCESS;
+ }
+ 
+-VkResult
++VKAPI_ATTR VkResult VKAPI_CALL
+ panvk_GetAndroidHardwareBufferPropertiesANDROID(
+    VkDevice device_h, const struct AHardwareBuffer *buffer,
+    VkAndroidHardwareBufferPropertiesANDROID *pProperties)
+diff --git a/src/panfrost/vulkan/panvk_android.h b/src/panfrost/vulkan/panvk_android.h
+index cbd4203..797156b 100644
+--- a/src/panfrost/vulkan/panvk_android.h
++++ b/src/panfrost/vulkan/panvk_android.h
+@@ -37,7 +37,7 @@ VkResult panvk_android_allocate_ahb_memory(
+    VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+    const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMemory);
+ 
+-VkResult panvk_GetAndroidHardwareBufferPropertiesANDROID(
++VKAPI_ATTR VkResult VKAPI_CALL panvk_GetAndroidHardwareBufferPropertiesANDROID(
+    VkDevice device_h, const struct AHardwareBuffer *buffer,
+    VkAndroidHardwareBufferPropertiesANDROID *pProperties);
+ 
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 97637ed..b08e2d2 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -1261,7 +1261,7 @@ finish:
+    return VK_SUCCESS;
+ }
+ 
+-VkResult
++VKAPI_ATTR VkResult VKAPI_CALL
+ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
+    VkDevice device_h, const struct AHardwareBuffer *buffer,
+    VkAndroidHardwareBufferPropertiesANDROID *pProperties)
+diff --git a/src/vulkan/runtime/vk_android.h b/src/vulkan/runtime/vk_android.h
+index ed20e97..ea67540 100644
+--- a/src/vulkan/runtime/vk_android.h
++++ b/src/vulkan/runtime/vk_android.h
+@@ -135,7 +135,7 @@ void vk_android_get_ahb_buffer_properties(
+ bool vk_android_rp_attachment_has_external_format(
+    const VkAttachmentDescription2 *desc);
+ 
+-VkResult vk_common_GetAndroidHardwareBufferPropertiesANDROID(
++VKAPI_ATTR VkResult VKAPI_CALL vk_common_GetAndroidHardwareBufferPropertiesANDROID(
+    VkDevice device_h, const struct AHardwareBuffer *buffer,
+    VkAndroidHardwareBufferPropertiesANDROID *pProperties);
+ 
+diff --git a/src/vulkan/runtime/vk_device_memory.c b/src/vulkan/runtime/vk_device_memory.c
+index 83cc917..a9953b4 100644
+--- a/src/vulkan/runtime/vk_device_memory.c
++++ b/src/vulkan/runtime/vk_device_memory.c
+@@ -191,7 +191,7 @@ vk_device_memory_destroy(struct vk_device *device,
+ }
+ 
+ #if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+-VkResult
++VKAPI_ATTR VkResult VKAPI_CALL
+ vk_common_GetMemoryAndroidHardwareBufferANDROID(
+    VkDevice _device,
+    const VkMemoryGetAndroidHardwareBufferInfoANDROID *pInfo,
+diff --git a/src/vulkan/wsi/wsi_x11_dlopen.c b/src/vulkan/wsi/wsi_x11_dlopen.c
+index 7ad4f64..df1bdf6 100644
+--- a/src/vulkan/wsi/wsi_x11_dlopen.c
++++ b/src/vulkan/wsi/wsi_x11_dlopen.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <dlfcn.h>
++#include <stdio.h>
+ #include <stdbool.h>
+ #include <stdlib.h>
+ 
+@@ -15,16 +16,16 @@
+ #include "util/macros.h"
+ #include "wsi_common_private.h"
+ 
+-static const char *const wsi_x11_libs[] = {
+-   "libxcb.so.1",
+-   "libX11-xcb.so.1",
+-   "libxcb-dri3.so.0",
+-   "libxcb-present.so.0",
+-   "libxcb-shm.so.0",
+-   "libxcb-sync.so.1",
+-   "libxcb-xfixes.so.0",
+-   "libxcb-randr.so.0",
+-   "libxshmfence.so.1",
++static const char *const wsi_x11_libs[][2] = {
++   { "libxcb.so.1", "libxcb.so" },
++   { "libX11-xcb.so.1", "libX11-xcb.so" },
++   { "libxcb-dri3.so.0", "libxcb-dri3.so" },
++   { "libxcb-present.so.0", "libxcb-present.so" },
++   { "libxcb-shm.so.0", "libxcb-shm.so" },
++   { "libxcb-sync.so.1", "libxcb-sync.so" },
++   { "libxcb-xfixes.so.0", "libxcb-xfixes.so" },
++   { "libxcb-randr.so.0", "libxcb-randr.so" },
++   { "libxshmfence.so.1", "libxshmfence.so" },
+ };
+ 
+ #define WSI_X11_SYMS(S) \
+@@ -127,10 +128,11 @@ wsi_x11_dl_unloaded(void)
+    abort();
+ }
+ 
+-#define S(sym) void *wsi_x11_dl_##sym = (void *)wsi_x11_dl_unloaded;
++#define S(sym) __attribute__((visibility("hidden"))) void *wsi_x11_dl_##sym = (void *)wsi_x11_dl_unloaded;
+ WSI_X11_SYMS(S)
+ #undef S
+ 
++#if defined(__aarch64__)
+ #define S(sym)                                                   \
+    __asm__(".text\n"                                             \
+            ".globl " #sym "\n"                                   \
+@@ -142,6 +144,26 @@ WSI_X11_SYMS(S)
+            "  ldr x16, [x16, :lo12:wsi_x11_dl_" #sym "]\n"       \
+            "  br x16\n"                                          \
+            ".size " #sym ", . - " #sym "\n");
++#elif defined(__arm__)
++#define S(sym)                                                   \
++   __asm__(".text\n"                                             \
++           ".arm\n"                                              \
++           ".globl " #sym "\n"                                   \
++           ".hidden " #sym "\n"                                  \
++           ".type " #sym ", %function\n"                         \
++           ".p2align 2\n"                                        \
++           #sym ":\n"                                            \
++           "  ldr ip, 1f\n"                                      \
++           "2:\n"                                                \
++           "  add ip, pc, ip\n"                                  \
++           "  ldr ip, [ip]\n"                                    \
++           "  bx ip\n"                                           \
++           "1:\n"                                                \
++           "  .word wsi_x11_dl_" #sym " - (2b + 8)\n"            \
++           ".size " #sym ", . - " #sym "\n");
++#else
++#error "Unsupported architecture for wsi_x11_dlopen"
++#endif
+ WSI_X11_SYMS(S)
+ #undef S
+ 
+@@ -160,15 +182,48 @@ wsi_x11_dl_lookup(void *const *handles, const char *name)
+    return NULL;
+ }
+ 
++static void *
++wsi_x11_dlopen_one(const char *const names[2])
++{
++   void *h = dlopen(names[0], RTLD_NOW | RTLD_LOCAL);
++   if (h)
++      return h;
++
++   h = dlopen(names[1], RTLD_NOW | RTLD_LOCAL);
++   if (h)
++      return h;
++
++#if defined(__ANDROID__)
++   const char *prefix = getenv("PREFIX");
++   if (prefix && prefix[0]) {
++      char path[512];
++      snprintf(path, sizeof(path), "%s/lib/%s", prefix, names[1]);
++      h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++      if (h)
++         return h;
++   }
++   {
++      char path[512];
++      snprintf(path, sizeof(path), "/data/data/com.termux/files/usr/lib/%s",
++               names[1]);
++      h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++      if (h)
++         return h;
++   }
++#endif
++   return NULL;
++}
++
+ static void
+ wsi_x11_dl_load(void)
+ {
+    void *handles[ARRAY_SIZE(wsi_x11_libs)];
+ 
+    for (unsigned i = 0; i < ARRAY_SIZE(wsi_x11_libs); i++) {
+-      handles[i] = dlopen(wsi_x11_libs[i], RTLD_NOW | RTLD_LOCAL);
++      handles[i] = wsi_x11_dlopen_one(wsi_x11_libs[i]);
+       if (!handles[i]) {
+-         mesa_loge("wsi/x11: dlopen(%s) failed: %s", wsi_x11_libs[i], dlerror());
++         mesa_loge("wsi/x11: dlopen(%s / %s) failed: %s",
++                   wsi_x11_libs[i][0], wsi_x11_libs[i][1], dlerror());
+          return;
+       }
+    }
