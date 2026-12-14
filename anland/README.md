@@ -30,8 +30,8 @@ plus two local patches for Samsung Galaxy A13 / Mali-G52 (Bifrost JM, arch v7).
   `fence.so` for Termux:X11.
 - `anland/linux-aarch64-cross.ini` — AArch64 glibc cross file (system cross
   toolchain; no NEURAX sysroot needed).
-- `anland/build-g52.sh` — reproducible build driver.
-- `anland/build-g52-vgem-fence.sh` — reproducible build for the vgem test ICD.
+- `anland/build-g52-glibc.sh` — reproducible AArch64 glibc build driver
+  (includes `0001`–`0004`, Anland staging, and native/vgem `sync_file` fences).
 
 `muic/0003` is deliberately NOT applied: it is CSF/G720-only (KCPU queues,
 `CQS_SET_OPERATION`, `FENCE_WAIT`) and does not apply to JM.
@@ -54,11 +54,8 @@ scripts/bootstrap-host-tools.sh --mesa "$PANVK_BUILD_ROOT/mesa" --out "$PANVK_BU
 ```
 
 ```sh
-chmod +x anland/build-g52.sh
-PANVK_JOBS=2 ./anland/build-g52.sh
-
-chmod +x anland/build-g52-vgem-fence.sh
-PANVK_BUILD_ROOT=/home/ubuntu/panvk-driver-builds/jmnative PANVK_JOBS=2 ./anland/build-g52-vgem-fence.sh
+chmod +x anland/build-g52-glibc.sh
+PANVK_BUILD_ROOT=/home/ubuntu/panvk-driver-builds/jmnative PANVK_JOBS=2 ./anland/build-g52-glibc.sh
 ```
 
 Outputs:
