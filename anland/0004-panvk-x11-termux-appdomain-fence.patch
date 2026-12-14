@@ -1,0 +1,69 @@
+diff --git a/src/vulkan/wsi/wsi_common_x11.c b/src/vulkan/wsi/wsi_common_x11.c
+index c4f1bfa4772..b6bf61d830b 100644
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -70,6 +70,9 @@
+ #include "loader/loader_dri_helper_screen.h"
+ 
+ #include <sys/mman.h>
++#ifdef __linux__
++#include <sys/xattr.h>
++#endif
+ 
+ #ifdef HAVE_SYS_SHM_H
+ #include <sys/ipc.h>
+@@ -1312,6 +1315,7 @@ struct x11_swapchain {
+ 
+    bool                                         has_dri3_modifiers;
+    bool                                         has_mit_shm;
++   bool                                         is_xwayland;
+    bool                                         has_async_may_tear;
+    bool                                         msc_estimate_is_stable;
+    /* sw present: ShmPutImage from memfd segments instead of PutImage */
+@@ -3174,6 +3178,20 @@ x11_sw_shm_supported(xcb_connection_t *conn)
+    return ok;
+ }
+ 
++/* Label memfds (xshmfence / sw_shm) so Android's appdomain (Termux:X11) can mmap them. */
++static void
++x11_label_android_appdomain_fd(const struct x11_swapchain *chain, int fd)
++{
++#ifdef __linux__
++   static const char ctx[] = "u:object_r:appdomain_tmpfs:s0";
++   if (fd < 0 || chain->is_xwayland || access("/dev/mali0", F_OK) != 0)
++      return;
++   int saved_errno = errno;
++   (void)fsetxattr(fd, "security.selinux", ctx, sizeof(ctx), 0);
++   errno = saved_errno;
++#endif
++}
++
+ static bool
+ x11_image_init_sw_shm(struct x11_swapchain *chain, struct x11_image *image)
+ {
+@@ -3183,6 +3201,8 @@ x11_image_init_sw_shm(struct x11_swapchain *chain, struct x11_image *image)
+    if (fd < 0)
+       return false;
+ 
++   x11_label_android_appdomain_fd(chain, fd);
++
+    /* Fix the size so the X server's mapping cannot be SIGBUSed by a shrink.
+     * Best effort: the tmpfile fallback cannot be sealed. */
+ #ifdef F_ADD_SEALS
+@@ -3347,6 +3367,8 @@ out_fence:
+    if (fence_fd < 0)
+       goto fail_pixmap;
+ 
++   x11_label_android_appdomain_fd(chain, fence_fd);
++
+    image->shm_fence = xshmfence_map_shm(fence_fd);
+    if (image->shm_fence == NULL)
+       goto fail_shmfence_alloc;
+@@ -3887,6 +3909,7 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->status = VK_SUCCESS;
+    chain->has_dri3_modifiers = wsi_conn->has_dri3_modifiers;
+    chain->has_mit_shm = wsi_conn->has_mit_shm;
++   chain->is_xwayland = wsi_conn->is_xwayland;
+    chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;
+    chain->has_reliable_msc = !wsi_conn->is_xwayland;
+ 

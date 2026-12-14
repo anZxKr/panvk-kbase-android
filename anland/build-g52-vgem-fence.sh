@@ -13,17 +13,17 @@ PIN="$(python3 -c "import json;print(json.load(open('$ROOT/sources.lock'))['mesa
 cd "$ROOT"
 export PATH="$HOST_TOOLS/bin:$PATH"
 
-echo "[1/7] fetch pinned Mesa $PIN"
+echo "[1/8] fetch pinned Mesa $PIN"
 mkdir -p "$BUILD_ROOT"
 [ -d "$MESA/.git" ] || ./scripts/fetch-mesa.sh "$BUILD_ROOT"
 git -C "$MESA" checkout -q --detach "$PIN"
 git -C "$MESA" reset --hard -q
 git -C "$MESA" clean -fdq
 
-echo "[2/7] documented NEURAX patch stack through p0175"
+echo "[2/8] documented NEURAX patch stack through p0175"
 ./scripts/prepare-rc5-tree.sh --mesa "$MESA"
 
-echo "[3/7] selected NEURAX patches for G52 Anland"
+echo "[3/8] selected NEURAX patches for G52 Anland"
 for n in 0002 0003 0004 0006 0008 0009; do
    p=$(find patches/debug -maxdepth 1 -name "$n-*.patch" | head -n1)
    [ -n "$p" ] || { echo "MISSING patch $n" >&2; exit 1; }
@@ -34,22 +34,27 @@ for n in 0002 0003 0004 0006 0008 0009; do
 done
 git -C "$MESA" am "$ROOT/muic/0001-panvk-kbase-anland-staging.patch"
 
-echo "[4/7] JM sync_file export workaround for G52 Anland"
+echo "[4/8] JM sync_file export workaround for G52 Anland"
 git -C "$MESA" apply "$ROOT/anland/0001-panvk-jm-sync-file-export.patch"
 git -C "$MESA" add -A
 git -C "$MESA" commit -q --no-verify -m "anland: JM sync_file export workaround"
 
-echo "[5/7] vgem sync_file bridge"
+echo "[5/8] vgem sync_file bridge"
 git -C "$MESA" apply "$ROOT/anland/0002-panvk-jm-vgem-sync-file.patch"
 git -C "$MESA" add -A
 git -C "$MESA" commit -q --no-verify -m "anland: JM vgem sync_file bridge" -m "Generated-by: LLM"
 
-echo "[6/7] native JM sync_file fence export"
+echo "[6/8] native JM sync_file fence export"
 git -C "$MESA" apply "$ROOT/anland/0003-panvk-jm-native-sync-file.patch"
 git -C "$MESA" add -A
 git -C "$MESA" commit -q --no-verify -m "anland: native JM sync_file fences" -m "Generated-by: LLM"
 
-echo "[7/7] configure + build aarch64 glibc ICD"
+echo "[7/8] X11 Termux appdomain memfd labeling for kbase"
+git -C "$MESA" apply "$ROOT/anland/0004-panvk-x11-termux-appdomain-fence.patch"
+git -C "$MESA" add -A
+git -C "$MESA" commit -q --no-verify -m "wsi/x11: label xshmfence/sw_shm memfds for Termux:X11 appdomain"
+
+echo "[8/8] configure + build aarch64 glibc ICD"
 mkdir -p "$OUT"
 if [ ! -f "$BDIR/build.ninja" ]; then
    meson setup "$BDIR" "$MESA" \

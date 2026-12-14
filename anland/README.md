@@ -24,6 +24,10 @@ plus two local patches for Samsung Galaxy A13 / Mali-G52 (Bifrost JM, arch v7).
   With `PANVK_KBASE_JM_NATIVE_FENCE=1`, only this path is used. The vgem worker
   is not started even if `PANVK_KBASE_JM_VGEM_FENCE=1`. Default/off keeps the
   previous 0002/0001 selection.
+- `anland/0004-panvk-x11-termux-appdomain-fence.patch` — labels X11 WSI
+  `xshmfence` and `sw_shm` memfds with `u:object_r:appdomain_tmpfs:s0` when
+  `/dev/mali0` exists and the server is not `Xwayland`, avoiding `LD_PRELOAD`
+  `fence.so` for Termux:X11.
 - `anland/linux-aarch64-cross.ini` — AArch64 glibc cross file (system cross
   toolchain; no NEURAX sysroot needed).
 - `anland/build-g52.sh` — reproducible build driver.
