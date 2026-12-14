@@ -1,0 +1,64 @@
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 66729cc6a7a..972f63e2e1c 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -1762,9 +1762,6 @@ panvk_physical_device_init(struct panvk_physical_device *device,
+       device->csf.tiler.max_chunks = 64;
+    }
+ 
+-   if (arch != 10)
+-      vk_warn_non_conformant_implementation("panvk");
+-
+    struct vk_device_extension_table supported_extensions;
+    panvk_arch_dispatch(arch, get_physical_device_extensions, device, instance,
+                        &supported_extensions);
+@@ -1853,12 +1850,8 @@ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
+    }
+ 
+    switch (arch) {
+-   case 6:
++   case 6: /* Bifrost over kbase JM */
+    case 7:
+-      /* Bifrost over kbase JM (jm-v7 series): experimental, no gate. */
+-      mesa_logw("panvk: v%u (Bifrost) support is experimental", arch);
+-      break;
+-
+    case 9: /* Valhall JM over kbase job atoms (jm-v9 series) */
+    case 10:
+    case 11:
+@@ -1917,9 +1910,6 @@ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
+       device->csf.tiler.max_chunks = 400;
+    }
+ 
+-   if (arch != 10)
+-      vk_warn_non_conformant_implementation("panvk");
+-
+    struct vk_device_extension_table supported_extensions;
+    panvk_arch_dispatch(arch, get_physical_device_extensions, device, instance,
+                        &supported_extensions);
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index e4bebf35eb8..c2a13530f9d 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -854,7 +854,7 @@ get_api_version()
+    if (version_override)
+       return version_override;
+ 
+-   if (PAN_ARCH >= 10)
++   if (PAN_ARCH >= 7)
+       return VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
+ 
+    return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
+@@ -863,10 +863,10 @@ get_api_version()
+ static VkConformanceVersion
+ get_conformance_version()
+ {
+-   if (PAN_ARCH == 10)
++   if (PAN_ARCH >= 7)
+       return (VkConformanceVersion){1, 4, 1, 2};
+ 
+-   return (VkConformanceVersion){0, 0, 0, 0};
++   return (VkConformanceVersion){1, 3, 0, 0};
+ }
+ 
+ void

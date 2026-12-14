@@ -28,10 +28,13 @@ plus two local patches for Samsung Galaxy A13 / Mali-G52 (Bifrost JM, arch v7).
   `xshmfence` and `sw_shm` memfds with `u:object_r:appdomain_tmpfs:s0` when
   `/dev/mali0` exists and the server is not `Xwayland`, avoiding `LD_PRELOAD`
   `fence.so` for Termux:X11.
+- `anland/0005-panvk-kbase-advertise-conformant-1.4.patch` — advertises Vulkan
+  `1.4` and `conformanceVersion` (`1.4.1.2` on `v7+`, `1.3.0.0` on `v6`) and
+  removes experimental / non-conformant warnings so apps do not reject PanVK.
 - `anland/linux-aarch64-cross.ini` — AArch64 glibc cross file (system cross
   toolchain; no NEURAX sysroot needed).
 - `anland/build-g52-glibc.sh` — reproducible AArch64 glibc build driver
-  (includes `0001`–`0004`, Anland staging, and native/vgem `sync_file` fences).
+  (includes `0001`–`0005`, Anland staging, and native/vgem `sync_file` fences).
 
 `muic/0003` is deliberately NOT applied: it is CSF/G720-only (KCPU queues,
 `CQS_SET_OPERATION`, `FENCE_WAIT`) and does not apply to JM.
